@@ -1,0 +1,357 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { X, Mic, MicOff, Video, VideoOff } from 'lucide-react';
+import { io, Socket } from 'socket.io-client';
+import type { Instance as SimplePeerInstance } from 'simple-peer';
+import SimplePeer from 'simple-peer';
+
+// Use relative URL to work with Vite's proxy
+const SOCKET_URL = '/';
+
+type RTCSdpType = 'offer' | 'answer' | 'pranswer' | 'rollback';
+
+interface SignalData {
+  type: RTCSdpType;
+  sdp?: string;
+  candidate?: RTCIceCandidateInit;
+  renegotiate?: boolean;
+  transceiverRequest?: {
+    kind: string;
+    init?: RTCRtpTransceiverInit;
+  };
+}
+
+interface VideoConsultationProps {
+  isOpen: boolean;
+  onClose: () => void;
+  patientName: string;
+  consultationId: string;
+  participantId: string;
+  isDoctor: boolean;
+}
+
+const VideoConsultation: React.FC<VideoConsultationProps> = ({
+  isOpen,
+  onClose,
+  patientName,
+  consultationId,
+  participantId,
+  isDoctor
+}): React.ReactElement | null => {
+  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [isMuted, setIsMuted] = useState(false);
+  const [isVideoOff, setIsVideoOff] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const localVideoRef = useRef<HTMLVideoElement>(null);
+  const remoteVideoRef = useRef<HTMLVideoElement>(null);
+  const socketRef = useRef<Socket | null>(null);
+  const peerRef = useRef<SimplePeerInstance | null>(null);
+  const roomId = consultationId;
+
+  const checkMediaPermissions = async (): Promise<void> => {
+    try {
+      const permissions = await navigator.permissions.query({ name: 'camera' as PermissionName });
+      const micPermissions = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+      
+      if (permissions.state === 'denied' || micPermissions.state === 'denied') {
+        throw new Error('Camera and microphone access is required. Please enable them in your browser settings and refresh the page.');
+      }
+    } catch (err) {
+      console.log('Permission check failed, will try direct access:', err);
+    }
+  };
+
+  const initializeMedia = async (): Promise<void> => {
+    try {
+      await checkMediaPermissions();
+      console.log('Requesting media permissions...');
+      
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: true
+        });
+        console.log('Full media access granted');
+        setLocalStream(stream);
+        if (localVideoRef.current) {
+          localVideoRef.current.srcObject = stream;
+        }
+
+        // Create and emit signal if we're the initiator
+        if (isDoctor && socketRef.current?.connected) {
+          const peer = new SimplePeer({
+            initiator: true,
+            trickle: false,
+            stream
+          });
+
+          peer.on('signal', (data: SignalData) => {
+            console.log('Generated signal:', data);
+            socketRef.current?.emit('send-signal', {
+              userToSignal: participantId,
+              callerID: socketRef.current.id,
+              signal: data
+            });
+          });
+
+          peer.on('stream', (remoteStream: MediaStream) => {
+            console.log('Received remote stream');
+            if (remoteVideoRef.current) {
+              remoteVideoRef.current.srcObject = remoteStream;
+            }
+            setRemoteStream(remoteStream);
+            setError(null);
+          });
+
+          peer.on('error', (err: Error) => {
+            console.error('Peer error:', err);
+            setError(`Video connection error: ${err.message}`);
+          });
+
+          peerRef.current = peer;
+        }
+      } catch (error: any) {
+        console.warn('Full media access failed:', error);
+        
+        if (error.name === 'NotAllowedError') {
+          throw new Error('Camera and microphone access is required. Please allow access in your browser settings and refresh the page.');
+        }
+        
+        // Try audio only if video fails
+        try {
+          console.log('Attempting audio-only fallback...');
+          const audioStream = await navigator.mediaDevices.getUserMedia({
+            video: false,
+            audio: true
+          });
+          console.log('Audio-only access granted');
+          setLocalStream(audioStream);
+          if (localVideoRef.current) {
+            localVideoRef.current.srcObject = audioStream;
+          }
+          setError('Video access not available. Proceeding with audio only.');
+        } catch (audioErr) {
+          console.error('Audio fallback failed:', audioErr);
+          throw new Error('Could not access camera or microphone. Please check your device connections and browser permissions.');
+        }
+      }
+    } catch (err: any) {
+      console.error('Media initialization error:', err);
+      setError(`${err.message} Please check your browser settings and device connections.`);
+      throw err;
+    }
+  };
+
+  useEffect(() => {
+    if (isOpen) {
+      try {
+        console.log('Attempting to connect to WebSocket server...');
+        socketRef.current = io(SOCKET_URL, {
+          reconnectionAttempts: 3,
+          timeout: 10000,
+          transports: ['websocket', 'polling'],
+          withCredentials: true
+        });
+
+        socketRef.current.on('connect', () => {
+          console.log('Socket connected with ID:', socketRef.current?.id);
+          setError(null);
+          initializeMedia().catch(err => {
+            console.error('Failed to initialize media:', err);
+            setError(err.message);
+          });
+        });
+
+        socketRef.current.on('connect_error', (error: Error) => {
+          console.error('Socket connection error:', error);
+          setError(`Failed to connect to video server: ${error.message}`);
+        });
+
+        socketRef.current.on('disconnect', (reason: string) => {
+          console.log('Socket disconnected:', reason);
+          setError('Disconnected from video server. Attempting to reconnect...');
+        });
+      } catch (err) {
+        console.error('Socket initialization error:', err);
+        setError('Failed to initialize video connection');
+      }
+    }
+    
+    return () => {
+      cleanup();
+      if (socketRef.current?.connected) {
+        socketRef.current.disconnect();
+      }
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!socketRef.current || !localStream) return;
+
+    socketRef.current.on('user-joined', (data: { signal: SignalData; callerID: string }) => {
+      try {
+        const peer = new SimplePeer({
+          initiator: false,
+          trickle: false,
+          stream: localStream
+        });
+
+        peer.on('signal', (signalData: SignalData) => {
+          socketRef.current?.emit('return-signal', {
+            signal: signalData,
+            callerID: data.callerID
+          });
+        });
+
+        peer.on('stream', (stream: MediaStream) => {
+          if (remoteVideoRef.current) {
+            remoteVideoRef.current.srcObject = stream;
+          }
+          setRemoteStream(stream);
+        });
+
+        peer.on('error', (err: Error) => {
+          console.error('Peer error:', err);
+          setError('Video connection error: ' + err.message);
+        });
+
+        peer.signal(data.signal);
+        peerRef.current = peer;
+      } catch (err) {
+        console.error('Error creating peer connection:', err);
+        setError('Failed to establish video connection');
+      }
+    });
+
+    socketRef.current.on('receiving-returned-signal', (data: { signal: SignalData }) => {
+      if (peerRef.current) {
+        try {
+          peerRef.current.signal(data.signal);
+        } catch (err) {
+          console.error('Error processing return signal:', err);
+          setError('Failed to process video connection signal');
+        }
+      }
+    });
+
+    socketRef.current.emit('join-room', roomId, participantId);
+  }, [roomId, participantId, localStream]);
+
+  const toggleMute = (): void => {
+    if (localStream) {
+      localStream.getAudioTracks().forEach((track: MediaStreamTrack): void => {
+        track.enabled = !track.enabled;
+      });
+      setIsMuted(!isMuted);
+    }
+  };
+
+  const toggleVideo = (): void => {
+    if (localStream) {
+      localStream.getVideoTracks().forEach((track: MediaStreamTrack): void => {
+        track.enabled = !track.enabled;
+      });
+      setIsVideoOff(!isVideoOff);
+    }
+  };
+
+  const cleanup = (): void => {
+    if (localStream) {
+      localStream.getTracks().forEach(track => track.stop());
+    }
+    if (peerRef.current) {
+      peerRef.current.destroy();
+    }
+    setLocalStream(null);
+    setRemoteStream(null);
+  };
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black bg-opacity-75 flex items-center justify-center">
+      <div className="bg-white rounded-lg shadow-xl w-full max-w-4xl p-4">
+        <div className="flex justify-between items-center mb-4">
+          <h2 className="text-xl font-semibold">
+            Consultation with {patientName}
+          </h2>
+          <button
+            onClick={onClose}
+            className="p-2 hover:bg-gray-100 rounded-full"
+          >
+            <X className="h-6 w-6" />
+          </button>
+        </div>
+
+        {error && (
+          <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative mb-4">
+            <span className="block sm:inline">{error}</span>
+          </div>
+        )}
+        
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="relative bg-gray-900 rounded-lg aspect-video">
+            <video
+              ref={remoteVideoRef}
+              autoPlay
+              playsInline
+              className="w-full h-full rounded-lg"
+            />
+            <div className="absolute top-4 left-4 bg-black bg-opacity-50 text-white px-3 py-1 rounded-full">
+              {patientName} {!remoteStream && "(Connecting...)"}
+            </div>
+          </div>
+
+          <div className="relative bg-gray-900 rounded-lg aspect-video">
+            <video
+              ref={localVideoRef}
+              autoPlay
+              playsInline
+              muted
+              className="w-full h-full rounded-lg"
+            />
+            <div className="absolute top-4 left-4 bg-black bg-opacity-50 text-white px-3 py-1 rounded-full">
+              You {isDoctor ? "(Doctor)" : ""}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex justify-center space-x-4 mt-4">
+          <button
+            onClick={toggleMute}
+            className={`p-3 rounded-full ${
+              isMuted ? 'bg-red-500' : 'bg-gray-200'
+            }`}
+          >
+            {isMuted ? (
+              <MicOff className="h-6 w-6 text-white" />
+            ) : (
+              <Mic className="h-6 w-6" />
+            )}
+          </button>
+          <button
+            onClick={toggleVideo}
+            className={`p-3 rounded-full ${
+              isVideoOff ? 'bg-red-500' : 'bg-gray-200'
+            }`}
+          >
+            {isVideoOff ? (
+              <VideoOff className="h-6 w-6 text-white" />
+            ) : (
+              <Video className="h-6 w-6" />
+            )}
+          </button>
+          <button
+            onClick={onClose}
+            className="px-4 py-2 bg-red-500 text-white rounded-lg"
+          >
+            End Call
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default VideoConsultation;
