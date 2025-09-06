@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: heal-grid-backend
+    env: node
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3000
+    cors:
+      - origin: https://heal-grid.web.app
